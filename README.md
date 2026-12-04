@@ -4,7 +4,9 @@
 
 ## 功能
 
-- 在有道词典（`www.youdao.com/result*`、`dict.youdao.com`）查词页面注入「加入 Anki」按钮
+- 在有道词典（`youdao.com`、`www.youdao.com`、`dict.youdao.com`）查词页面注入「加入 Anki」按钮
+  - 三个域名都必须覆盖：有道是 Vue SPA，首页搜词走 `history.pushState` 不重载文档，内容脚本需要在首页就常驻，才能接住后续的 URL 变化
+  - 按钮用美式音标（按「美」标签取），并按「词性 + 释义」「英文 + 中文」成对入库
 - 自动抓取单词的音标、释义和例句
 - 通过 AnkiConnect 将卡片写入指定牌组
 - 弹出设置页：自定义目标牌组名称、测试 AnkiConnect 连接

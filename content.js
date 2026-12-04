@@ -1,12 +1,17 @@
 /*
  * 有道词典 → Anki · 内容脚本
  * 在有道搜索结果页注入「加入 Anki」按钮，点击后把当前词条发给背景脚本。
- * 有道页面是 SPA，通过监听 URL 变化处理连续查词。
+ *
+ * 有道是 Vue SPA：首页搜词走 history.pushState，文档不重新加载，
+ * Chrome 不会再次注入内容脚本。所以脚本在所有有道页面常驻，
+ * 靠监听 URL 变化 + 补回被重渲染冲掉的按钮来维护按钮。
  */
 (function () {
   'use strict';
 
   const BTN_ID = 'anki-youdao-btn';
+  const MAX_ATTEMPTS = 40;   // 最多等 10 秒让页面渲染出词头
+  const WAIT_DEFS = 6;       // 释义最多等约 1.5 秒
 
   function getCurrentWord() {
     const url = new URL(location.href);
@@ -25,15 +30,36 @@
     return out;
   }
 
-  function collectEntry(word) {
-    const phonetics = pickTexts(['.phone', '.word-phonetic', '.phonetic'])
+  /*
+   * 新版结构：
+   *   <div class="per-phone"><span>美</span><span class="phonetic">/ həˈloʊ /</span></div>
+   * 「英」/「美」是独立 span，音标 span 里只有音标本身，
+   * 所以不能靠「文本里含『美』字」来判断，必须按容器标签取。
+   */
+  function collectPhonetic() {
+    const byLabel = new Map();
+    document.querySelectorAll('.per-phone').forEach((box) => {
+      const labelEl = Array.from(box.querySelectorAll('span'))
+        .find((s) => !s.classList.contains('phonetic'));
+      const phEl = box.querySelector('.phonetic');
+      const label = (labelEl?.textContent || '').trim();
+      const ph = (phEl?.textContent || '').trim();
+      if (label && ph) byLabel.set(label, ph);
+    });
+    if (byLabel.has('美')) return byLabel.get('美');
+    if (byLabel.has('英')) return byLabel.get('英');
+
+    // 旧版结构兜底
+    const olds = pickTexts(['.phone', '.word-phonetic', '.phonetic'])
       .map((t) => t.replace(/\s+/g, ' '))
       .filter((t) => t.length > 0 && t.length < 120);
+    const us = olds.find((t) => /美/.test(t));
+    return us || olds[0] || '';
+  }
 
-    // 优先取「美」式音标，去掉"美"字只留音标符号
+  function collectEntry(word) {
+    const src = collectPhonetic();
     let phonetic = '';
-    const us = phonetics.find((t) => /美/.test(t));
-    const src = us || phonetics[0] || '';
     if (src) {
       const m = src.match(/\[[^\]]+\]/) || src.match(/\/[^/]+\//);
       phonetic = m ? m[0] : src.replace(/^美\s*/, '');
@@ -82,32 +108,31 @@
     };
   }
 
-  function findAnchor(word) {
-    const head = document.querySelector('.word-head');
-    if (head) return head;
-    const h1 = document.querySelector('h1');
-    if (h1) return h1;
-    if (word) {
-      const els = document.querySelectorAll('span, div, b, strong');
-      for (const el of els) {
-        if ((el.innerText || '').trim() === word) return el;
-        if (el.children.length > 3) break; // 避免深入正文
-      }
-    }
-    return document.body;
+  /*
+   * 只认词头容器。找不到就返回 null —— 绝不能退化到 document.body：
+   * 那样 insertBefore 会把按钮插到 <body> 之外（<html> 下），浏览器不会渲染。
+   */
+  function findAnchor() {
+    return document.querySelector('.word-head');
   }
 
   function injectButton(entry) {
-    document.getElementById(BTN_ID)?.remove();
+    const anchor = findAnchor();
+    if (!anchor) return false;
+
+    const existing = document.getElementById(BTN_ID);
+    if (existing && existing.dataset.word === entry.word) return true;
+    existing?.remove();
 
     const btn = document.createElement('button');
     btn.id = BTN_ID;
     btn.type = 'button';
+    btn.dataset.word = entry.word;
     btn.textContent = '＋ 加入 Anki';
     btn.addEventListener('click', () => sendToAnki(btn, entry));
 
-    const anchor = findAnchor(entry.word);
     anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+    return true;
   }
 
   async function sendToAnki(btn, entry) {
@@ -130,18 +155,51 @@
     setTimeout(() => { btn.textContent = '＋ 加入 Anki'; btn.classList.remove('done', 'failed'); }, 4000);
   }
 
-  function refresh() {
-    const word = getCurrentWord();
-    if (!word) return;
-    // 等页面渲染出释义再收集
-    setTimeout(() => injectButton(collectEntry(word)), 800);
+  // ---- 注入调度：等词头渲染出来再插按钮 ----
+  let targetWord = '';
+  let injectTimer = null;
+  let attempts = 0;
+
+  function scheduleAttempt() {
+    injectTimer = setTimeout(() => {
+      injectTimer = null;
+      const word = targetWord;
+      const hasDefs = !!document.querySelector(
+        '.simple .basic .word-exp, .basic .trans li, .wordGroup li'
+      );
+      if (findAnchor() && (hasDefs || attempts >= WAIT_DEFS)) {
+        injectButton(collectEntry(word));
+      } else if (attempts++ < MAX_ATTEMPTS) {
+        scheduleAttempt();
+      }
+    }, 250);
   }
 
-  // SPA：监听 URL 变化（有道跳转不刷新页面）
-  let lastUrl = location.href;
-  setInterval(() => {
-    if (location.href !== lastUrl) { lastUrl = location.href; refresh(); }
-  }, 500);
+  function requestInject(word) {
+    if (word === targetWord && injectTimer) return; // 已经在等这个词了
+    targetWord = word;
+    attempts = 0;
+    if (injectTimer) { clearTimeout(injectTimer); injectTimer = null; }
+    scheduleAttempt();
+  }
 
-  refresh();
+  /*
+   * SPA：URL 变化即重查（pushState 不触发 popstate，只能轮询）。
+   * 同时兜底检查按钮是否被 Vue 重渲染冲掉，掉了就补回。
+   */
+  let lastUrl = location.href;
+  function tick() {
+    const word = getCurrentWord();
+    if (!word) { lastUrl = location.href; return; }
+
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      requestInject(word);
+      return;
+    }
+    if (!document.getElementById(BTN_ID)) requestInject(word);
+  }
+
+  setInterval(tick, 500);
+  tick();
 })();
