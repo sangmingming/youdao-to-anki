@@ -1,18 +1,36 @@
 /*
  * 有道词典 → Anki · 背景脚本（MV3 Service Worker）
- * 负责与本地 AnkiConnect（127.0.0.1:8765）通信：
+ * 负责与本地 AnkiConnect 通信：
+ *  - 端口可在插件弹窗中修改（默认 8765），存于 chrome.storage.sync
  *  - 自动创建目标牌组
  *  - 自动创建卡片模板「Youdao-Basic」（Word / Phonetic / Concise / Examples / Audio，含美式发音）
  *  - 导入前去重（牌组内同词不重复添加）
  */
 'use strict';
 
-const ANKI_URL = 'http://127.0.0.1:8765';
+const DEFAULT_PORT = 8765;
 const MODEL_NAME = 'Youdao-Basic';
 const DEFAULT_DECK = '有道生词';
 const FIELDS = ['Word', 'Phonetic', 'Concise', 'Examples', 'Audio'];
 
 function sameFields(a, b) { return a.join('|') === b.join('|'); }
+
+// 端口必须是 1-65535 的整数，非法输入一律回落到默认端口
+function normalizePort(value) {
+  const s = String(value ?? '').trim();
+  if (!/^\d+$/.test(s)) return DEFAULT_PORT;
+  const p = Number(s);
+  return (p >= 1 && p <= 65535) ? p : DEFAULT_PORT;
+}
+
+async function getPort() {
+  const { port } = await chrome.storage.sync.get({ port: DEFAULT_PORT });
+  return normalizePort(port);
+}
+
+async function getAnkiUrl() {
+  return `http://127.0.0.1:${await getPort()}`;
+}
 
 const MODEL_CSS = `
   .card { font-family: -apple-system, "Segoe UI", sans-serif; font-size: 22px; text-align: center; padding: 24px; line-height: 1.6; }
@@ -37,12 +55,13 @@ async function getDeck() {
 }
 
 async function invoke(action, params = {}) {
-  const res = await fetch(ANKI_URL, {
+  const url = await getAnkiUrl();
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, version: 6, params })
   });
-  if (!res.ok) throw new Error('AnkiConnect 无响应（' + res.status + '）');
+  if (!res.ok) throw new Error('AnkiConnect 无响应（' + res.status + '，' + url + '）');
   const data = await res.json();
   if (data.error) throw new Error(data.error);
   return data.result;
@@ -135,8 +154,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true; // 异步响应
   }
   if (msg.type === 'PING_ANKI') {
-    invoke('version')
-      .then((v) => sendResponse({ ok: true, version: v }))
+    // 无论成败都回传实际使用的 URL，方便排查端口问题
+    getAnkiUrl()
+      .then((url) =>
+        invoke('version')
+          .then((v) => sendResponse({ ok: true, version: v, url }))
+          .catch((e) => sendResponse({ ok: false, error: e.message || String(e), url }))
+      )
       .catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
     return true;
   }

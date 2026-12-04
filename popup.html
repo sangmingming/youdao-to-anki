@@ -19,6 +19,8 @@
   <h3>有道 → Anki 设置</h3>
   <label for="deck">导入到牌组：</label>
   <input id="deck" type="text" placeholder="有道生词">
+  <label for="port">AnkiConnect 端口：</label>
+  <input id="port" type="number" min="1" max="65535" step="1" placeholder="8765">
   <button id="save">保存设置</button>
   <button id="ping" style="margin-top:8px">测试 AnkiConnect 连接</button>
   <div id="status"></div>
